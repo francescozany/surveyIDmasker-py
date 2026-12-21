@@ -9,5 +9,5 @@ authors:
     given-names: Francesco
     affiliation: Georgetown University
     email: fz150@georgetown.edu
-# Same Zenodo concept DOI as the R package until the Python port gets its own.
-doi: 10.5281/zenodo.23599338
+# Zenodo concept DOI of the Python port (always the latest version).
+doi: 10.5281/zenodo.25502684

@@ -166,4 +166,6 @@ pip install -e ".[dev]" && pytest
 ## Cite
 
 > Zanibellato, F. (2026). *surveyIDmasker: Mask participant identifiers in
-> survey exports* (Version 0.3.3). Zenodo. https://doi.org/10.5281/zenodo.23599338
+> survey exports (Python port)* (Version 0.3.3). Zenodo. https://doi.org/10.5281/zenodo.25502684
+
+The R package has its own record: https://doi.org/10.5281/zenodo.23599338
