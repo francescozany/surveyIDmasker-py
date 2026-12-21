@@ -1,0 +1,2 @@
+# Fixtures are fingerprinted, so their bytes must not change on checkout (e.g. CRLF on Windows).
+tests/fixtures/* -text
