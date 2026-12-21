@@ -4,12 +4,13 @@ import re
 from . import utils
 from .key import read_key_file
 from .mask import decrypt_code
-from .read_write import read_survey, write_survey
+from .read_write import read_units, write_survey, write_workbook
 
 LAT_TAG = "\x1fa"
 LON_TAG = "\x1fo"
 # "MSK" + optional region and "_" (MSKIT_..., MSKUS-CT_...) + code.
-_TOKEN = re.compile(r"(?<![A-Za-z0-9_-])MSK(?:[A-Z]{2}(?:-[A-Z0-9]{1,3})?_)?[A-Za-z0-9]{10,}(?![A-Za-z0-9_-])")
+# A code can follow or precede a "-" when it replaced an ID inside text.
+_TOKEN = re.compile(r"(?<![A-Za-z0-9_])MSK(?:[A-Z]{2}(?:-[A-Z0-9]{1,3})?_)?[A-Za-z0-9]{10,}(?![A-Za-z0-9_])")
 
 
 def decode_value(val):
@@ -55,7 +56,7 @@ def _expand_masked(file):
     return files
 
 
-def reidentify(file, key_file, output=None, overwrite=False, header_rows=None):
+def reidentify(file, key_file, output=None, overwrite=False, header_rows=None, quiet=False):
     """Turn masked codes back into the original identifiers.
 
     Reads a file masked by :func:`mask_survey` and, using the private key
@@ -63,25 +64,28 @@ def reidentify(file, key_file, output=None, overwrite=False, header_rows=None):
     value. ``MSKblank`` becomes an empty cell again. The masked file is not
     changed. ``file`` can also be a list of files or a folder (all masked files
     in it). Returns a dict with the re-identified ``data`` and the ``output``
-    path; with several files both are dicts keyed by file.
+    path; with several files both are dicts keyed by file. For an Excel file
+    with several sheets, ``data`` is a dict keyed by sheet. ``quiet=True``
+    prints nothing.
     """
     key = read_key_file(key_file)
     files = _expand_masked(file)
     if len(files) == 1:
-        return _reidentify_one(files[0], key, output, overwrite, header_rows)
+        return _reidentify_one(files[0], key, output, overwrite, header_rows, quiet)
     if output is not None:
         raise ValueError("`output` can only be used with one file.")
     res = {}
     for f in files:
-        print(f"\n{os.path.basename(f)}:")
-        res[f] = _reidentify_one(f, key, None, overwrite, header_rows)
+        if not quiet:
+            print(f"\n{os.path.basename(f)}:")
+        res[f] = _reidentify_one(f, key, None, overwrite, header_rows, quiet)
     return {"data": {f: r["data"] for f, r in res.items()},
             "output": {f: r["output"] for f, r in res.items()}}
 
 
-def _reidentify_one(file, key, output, overwrite, header_rows):
-    x = read_survey(file, header_rows)
-    data = x.data
+def _reidentify_one(file, key, output, overwrite, header_rows, quiet=False):
+    # Every sheet of an Excel file.
+    units = read_units(file, header_rows)
 
     base = re.sub(r"_masked(_\d{4}-\d{2}-\d{2}_\d{2}-\d{2})?(\.[^.]+)$", r"\2", file)
     out_path = output or re.sub(r"(\.[^.]+)$", f"_reidentified_{utils.time_stamp()}\\1", base)
@@ -103,30 +107,38 @@ def _reidentify_one(file, key, output, overwrite, header_rows):
         restored += 1
         return cache[tok]
 
-    for col in data.columns:
-        v = list(data[col])
-        if not any(isinstance(s, str) and "MSK" in s for s in v):
-            continue
-        new = []
-        for s in v:
-            if not (isinstance(s, str) and "MSK" in s):
-                new.append(s)
-            elif s == "MSKblank":
-                new.append("")
-            else:
-                new.append(_TOKEN.sub(restore, s))
-        if new != v:
-            data[col] = new
-            changed.append(col)
+    for x in units.values():
+        data = x.data
+        for col in data.columns:
+            v = list(data[col])
+            if not any(isinstance(s, str) and "MSK" in s for s in v):
+                continue
+            new = []
+            for s in v:
+                if not (isinstance(s, str) and "MSK" in s):
+                    new.append(s)
+                elif s == "MSKblank":
+                    new.append("")
+                else:
+                    new.append(_TOKEN.sub(restore, s))
+            if new != v:
+                data[col] = new
+                changed.append(f"{x.sheet}: {col}" if len(units) > 1 else col)
     if restored == 0 and unknown > 0:
         raise ValueError(f"None of the codes in {os.path.basename(file)} match this key "
                          f"(created {key.created}). The report of the masked file says "
                          "when its key was created.")
 
-    write_survey(x, out_path, changed=changed)
-    print(f"Restored {restored} value(s) in {len(changed)} column(s): {', '.join(map(str, changed))}")
-    if unknown:
-        print(f"Note: {unknown} code(s) were not made with this key and were left unchanged.")
-    print(f"Re-identified file: {out_path}")
-    print("This file contains identifiers again: keep it private.")
+    parts = list(units.values())
+    if len(parts) > 1:
+        write_workbook(parts, out_path)
+    else:
+        write_survey(parts[0], out_path, changed=changed)
+    if not quiet:
+        print(f"Restored {restored} value(s) in {len(changed)} column(s): {', '.join(map(str, changed))}")
+        if unknown:
+            print(f"Note: {unknown} code(s) were not made with this key and were left unchanged.")
+        print(f"Re-identified file: {out_path}")
+        print("This file contains identifiers again: keep it private.")
+    data = ({x.sheet: x.data for x in parts} if len(parts) > 1 else parts[0].data)
     return {"data": data, "output": out_path}

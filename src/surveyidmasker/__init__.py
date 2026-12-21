@@ -1,6 +1,6 @@
 """Mask participant identifiers in survey exports (Python port of the
 surveyIDmasker R package; key files and codes are interchangeable)."""
-__version__ = "0.3.0"
+__version__ = "0.3.3"
 
 from .check import check_survey
 from .detect import suggest_id_columns
@@ -10,6 +10,7 @@ from .read_write import read_survey
 from .reidentify import reidentify
 from .scan_text import scan_text
 from .survey import list_columns, mask_survey
+from .verify import verify_report
 
 
 def citation():
@@ -18,4 +19,4 @@ def citation():
 
 
 __all__ = ["check_survey", "list_columns", "mask_survey", "mask_values", "new_key_file", "read_survey",
-           "reidentify", "scan_text", "suggest_id_columns", "citation"]
+           "reidentify", "scan_text", "suggest_id_columns", "verify_report", "citation"]

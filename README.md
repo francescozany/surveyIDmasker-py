@@ -19,7 +19,7 @@ can `reidentify` files masked by the other.
 
 ## Install
 
-Python 3.11 or newer.
+Python 3.11 or newer. (R users: `install.packages("surveyIDmasker")`.)
 
 ```bash
 pip install surveyidmasker
@@ -72,6 +72,33 @@ masked columns and checksum, and names the key only by when it was created.
 The key file keeps the list of every file masked with it. `reidentify()` also
 takes several files or a folder.
 
+### Excel files with several sheets
+
+Every sheet is masked, with the same key, and the masked file keeps all of them
+(values only, not the formatting). Sheets are named like `study.xlsx [Data]`, so
+rules can differ by sheet:
+
+```python
+mask_survey("study.xlsx", columns={"study.xlsx [Data]": "suggested",
+                                   "study.xlsx [Pilot]": ["workerId"]})
+list_columns("study.xlsx", sheet="Pilot")     # one sheet at a time
+```
+
+### Timestamped report and checking it
+
+```python
+res = mask_survey("my_study.csv", columns="suggested", timestamp=True)
+verify_report(res.output)     # or verify_report("my_study_masked_..._report.txt")
+```
+
+`timestamp=True` gets an independent [RFC 3161](https://www.rfc-editor.org/rfc/rfc3161)
+timestamp of the report from a public service (only its SHA-256 fingerprint is sent, and
+an internet connection is needed). It is added at the end of the report and shows that the
+report existed at that time and has not changed since. `verify_report()` also checks
+that the masked files still match the fingerprints in the report (a renamed file or report
+is recognized) and lists their masked columns. If no service answers, everything is still
+saved and the report says so.
+
 ### In one line (scripts, AI agents)
 
 Anything you pass is not asked:
@@ -94,6 +121,8 @@ surveyidmasker columns my_study.sav
 surveyidmasker mask my_study.csv --columns suggested --ip full --latlon full
 surveyidmasker mask study1.csv study2.sav --columns suggested     # one key for both
 surveyidmasker check my_study_masked_*.csv                           # anything still identifying?
+surveyidmasker mask my_study.csv --columns suggested --timestamp     # timestamped report
+surveyidmasker verify my_study_masked_*.csv                          # file and report unchanged?
 surveyidmasker reidentify my_study_masked_*.csv --key-file my_study_KEY_*.txt
 ```
 
@@ -115,13 +144,14 @@ surveyidmasker reidentify my_study_masked_*.csv --key-file my_study_KEY_*.txt
   from <https://db-ip.com/db/lite.php> (`ip_db="path/to/dbip-city-lite.csv"`).
   IP geolocation by DB-IP (db-ip.com), CC BY 4.0: please credit it.
 - **Free text**: other columns are checked for things that look like IDs,
-  emails, IP addresses or phone numbers. Use `mask_text=True` to replace them too.
+  emails, IP addresses or phone numbers, and the rows where they were found are listed.
+  Use `mask_text=True` to replace them too (the guided mode asks before saving).
 - **Location details** such as `zip`, `city` or `region` columns (added by some
   geolocation steps) are suggested too: a zip code can identify a person.
 - **CSV files must be UTF-8**, as Qualtrics and most tools save them. Other
   encodings (e.g. CSVs saved by Excel in China) are refused with an error: save
   the file again as "CSV UTF-8" first.
-- **Excel files: only the first sheet** is read and written.
+- **Excel files** keep all their sheets, but only values are written, not the formatting.
 - **Before sharing**, `check_survey("my_study_masked_....csv")` lists anything
   that still looks identifying.
 - Your survey responses never leave your computer. How the codes are made is
@@ -136,4 +166,4 @@ pip install -e ".[dev]" && pytest
 ## Cite
 
 > Zanibellato, F. (2026). *surveyIDmasker: Mask participant identifiers in
-> survey exports* (Version 0.3.0). Zenodo. https://doi.org/10.5281/zenodo.23599338
+> survey exports* (Version 0.3.3). Zenodo. https://doi.org/10.5281/zenodo.23599338

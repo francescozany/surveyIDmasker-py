@@ -39,10 +39,11 @@ def detect_header_rows(rows):
     return 1
 
 
-def read_survey(path, header_rows=None) -> Survey:
+def read_survey(path, header_rows=None, sheet=1) -> Survey:
     """Read a CSV, SPSS (.sav), Stata (.dta) or Excel (.xlsx) survey file, keeping any extra
     header rows so the file can be written back unchanged apart from the
-    masked columns."""
+    masked columns. For Excel files ``sheet`` is the sheet to read (name or
+    number, 1 = first); ``mask_survey`` masks every sheet."""
     path = os.fspath(path)
     if not os.path.exists(path):
         raise FileNotFoundError(f"File not found: {path}")
@@ -56,7 +57,7 @@ def read_survey(path, header_rows=None) -> Survey:
     if ext == "dta":
         return _read_stats(path, "dta")
     if ext == "xlsx":
-        return _read_xlsx(path, header_rows)
+        return _read_xlsx(path, header_rows, sheet)
     raise ValueError(f"Unsupported file type '.{ext}'. Use a .csv, .sav, .dta or .xlsx file.")
 
 
@@ -90,21 +91,75 @@ def _read_csv(path, header_rows):
                   names=names, bom=bom)
 
 
-def _read_xlsx(path, header_rows):
+def _read_xlsx(path, header_rows, sheet=1):
     import openpyxl
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
-    ws = wb.worksheets[0]
-    ws.reset_dimensions()  # some writers omit the sheet size
-    rows = [list(r) for r in ws.iter_rows(values_only=True)]
+    try:
+        names = wb.sheetnames
+        name = names[sheet - 1] if isinstance(sheet, int) and 1 <= sheet <= len(names) else sheet
+        if not isinstance(name, str) or name not in names:
+            raise ValueError(f"{os.path.basename(path)} has no sheet {sheet}. "
+                             f"Its sheets: {', '.join(names)}")
+        ws = wb[name]
+        ws.reset_dimensions()  # some writers omit the sheet size
+        rows = [list(r) for r in ws.iter_rows(values_only=True)]
+    finally:
+        wb.close()
     while rows and all(v is None for v in rows[-1]):
         rows.pop()
     width = max((len(r) for r in rows), default=0)
     rows = [r + [None] * (width - len(r)) for r in rows]
     top = [[to_str(v) or "" for v in r] for r in rows[:3]]
+    if not top:
+        return Survey(data=pd.DataFrame(), format="xlsx", header=[], names=[], sheet=name)
     h = detect_header_rows(top) if header_rows is None else header_rows
-    names = top[0] if top else []
-    return Survey(data=_frame(names, rows[h:]), format="xlsx", header=top[:h],
-                  names=names, sheet=ws.title)
+    names_ = top[0]
+    return Survey(data=_frame(names_, rows[h:]), format="xlsx", header=top[:h],
+                  names=names_, sheet=name)
+
+
+def xlsx_sheets(path):
+    import openpyxl
+    wb = openpyxl.load_workbook(path, read_only=True)
+    try:
+        return list(wb.sheetnames)
+    finally:
+        wb.close()
+
+
+def read_units(path, header_rows=None):
+    """The parts of a file that are masked: each sheet of an Excel file, or
+    the whole file. Named by ``path``, or ``"path [sheet]"`` for Excel files
+    with several sheets (sheet names cannot contain "[" or "]")."""
+    path = os.fspath(path)
+    if os.path.splitext(path)[1].lower() != ".xlsx":
+        return {path: read_survey(path, header_rows)}
+    sheets = xlsx_sheets(path)
+    if len(sheets) == 1:
+        return {path: read_survey(path, header_rows)}
+    return {f"{path} [{s}]": read_survey(path, header_rows, sheet=s) for s in sheets}
+
+
+def unit_file(unit):
+    """The file a part belongs to."""
+    return re.sub(r" \[[^\]\[]*\]$", "", unit)
+
+
+def unit_label(unit):
+    """How a part is called on screen and in reports."""
+    return os.path.basename(unit)
+
+
+def units_summary(units):
+    """"study.xlsx: 3 sheets (Data: 120 rows, 30 columns; ...)" or
+    "study.csv: 120 rows, 30 columns"."""
+    def size(x):
+        return f"{len(x.data)} rows, {x.data.shape[1]} columns"
+    first = next(iter(units))
+    if len(units) == 1:
+        return f"{os.path.basename(unit_file(first))}: {size(units[first])}"
+    return (f"{os.path.basename(unit_file(first))}: {len(units)} sheets ("
+            + "; ".join(f"{x.sheet}: {size(x)}" for x in units.values()) + ")")
 
 
 def _read_stats(path, fmt):
@@ -132,15 +187,24 @@ def write_survey(x: Survey, path, changed=()):
     elif x.format in ("sav", "dta"):
         _write_stats(x, path, changed)
     elif x.format == "xlsx":
-        import openpyxl
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = x.sheet or "Sheet1"
-        for r in x.header:
+        write_workbook([x], path)
+    return path
+
+
+def write_workbook(sheets, path):
+    """Writes the sheets (results of read_survey) into one Excel file, in
+    order. Only the values are written."""
+    import openpyxl
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for x in sheets:
+        ws = wb.create_sheet(x.sheet or "Sheet1")
+        for r in (x.header or []):
             ws.append(list(r))
-        for row in d.itertuples(index=False, name=None):
-            ws.append([None if (v is None or v != v) else v for v in row])
-        wb.save(path)
+        if x.data.shape[1]:
+            for row in x.data.itertuples(index=False, name=None):
+                ws.append([None if (v is None or v != v) else v for v in row])
+    wb.save(path)
     return path
 
 

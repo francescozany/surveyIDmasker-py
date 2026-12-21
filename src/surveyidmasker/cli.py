@@ -1,7 +1,8 @@
 import argparse
 import sys
 
-from . import check_survey, citation, list_columns, mask_survey, new_key_file, reidentify
+from . import (check_survey, citation, list_columns, mask_survey, new_key_file, reidentify,
+               verify_report)
 
 
 def _columns(values):
@@ -26,7 +27,11 @@ def main(argv=None):
     m.add_argument("--ip-db")
     m.add_argument("--key-file")
     m.add_argument("--no-scan-text", action="store_true")
-    m.add_argument("--mask-text", action="store_true")
+    m.add_argument("--mask-text", action="store_true",
+                   help="also replace identifiers found in other columns (asked when guided)")
+    m.add_argument("--timestamp", action="store_true",
+                   help="get an independent RFC 3161 timestamp of the report (needs internet)")
+    m.add_argument("--quiet", action="store_true")
     m.add_argument("--output")
     m.add_argument("--overwrite", action="store_true")
     m.add_argument("--header-rows", type=int)
@@ -37,6 +42,11 @@ def main(argv=None):
     r.add_argument("--output")
     r.add_argument("--overwrite", action="store_true")
     r.add_argument("--header-rows", type=int)
+    r.add_argument("--quiet", action="store_true")
+
+    v = sub.add_parser("verify", help="check masked files against their report (and timestamp)")
+    v.add_argument("files", nargs="+", help="masked file(s) or report(s)")
+    v.add_argument("--header-rows", type=int)
 
     k0 = sub.add_parser("check", help="list what still looks identifying in a file")
     k0.add_argument("files", nargs="+", help="file(s) or a folder")
@@ -54,9 +64,12 @@ def main(argv=None):
     try:
         if a.cmd == "mask":
             mask_survey((a.files if len(a.files) > 1 else a.files[0]) if a.files else None, _columns(a.columns), a.ip, a.latlon, a.ip_db, a.key_file,
-                        not a.no_scan_text, a.mask_text, a.output, a.overwrite, a.header_rows)
+                        not a.no_scan_text, True if a.mask_text else None, a.output, a.overwrite,
+                        a.header_rows, timestamp=True if a.timestamp else None, quiet=a.quiet)
         elif a.cmd == "reidentify":
-            reidentify(a.files if len(a.files) > 1 else a.files[0], a.key_file, a.output, a.overwrite, a.header_rows)
+            reidentify(a.files if len(a.files) > 1 else a.files[0], a.key_file, a.output, a.overwrite, a.header_rows, a.quiet)
+        elif a.cmd == "verify":
+            verify_report(a.files if len(a.files) > 1 else a.files[0], a.header_rows)
         elif a.cmd == "check":
             check_survey(a.files if len(a.files) > 1 else a.files[0], a.header_rows)
         elif a.cmd == "columns":

@@ -1,3 +1,34 @@
+# surveyidmasker (Python) 0.3.3
+
+Port of surveyIDmasker (R) 0.3.3. Codes and key files are unchanged, so R and Python
+stay interchangeable.
+
+* **Excel files with several sheets**: every sheet is masked with the same key, and the
+  masked file keeps all the sheets (values only, not formatting). Sheets are listed as
+  `study.xlsx [Data]` in the screen output, the report (one section per sheet) and the
+  `columns=`, `ip=` and `latlon=` rules. `check_survey()`, `reidentify()` and
+  `verify_report()` read every sheet; `read_survey()` and `list_columns()` take `sheet=`.
+* Columns that are already masked are not suggested again, and a file with nothing else to
+  mask gives the error "This file is already masked".
+* The free-text scan lists the rows where each identifier was found ("row 5", "rows 5, 9, 12"),
+  on screen and in the report, and no longer mistakes the end of a random ID in a file name
+  for an MTurk worker ID.
+* `reidentify()` restores codes written next to a dash (`img-MSK...-v2.jpg`).
+* Guided mode shows identifiers found in other columns before saving and asks whether to
+  replace them with the same codes as in the masked columns. In one-line calls this happens
+  only with `mask_text=True`.
+* **Timestamped reports**: `mask_survey(timestamp=True)` (`--timestamp`) gets an independent
+  RFC 3161 timestamp of the report from a public service (only the report's SHA-256
+  fingerprint is sent) and adds it at the end of the report. If no service answers, everything
+  is still saved and the report says so. Needs the `certifi` package (installed with it).
+* New `verify_report()` (`surveyidmasker verify`): checks that masked files have not changed
+  since their report was written, that a timestamped report has not changed since it was
+  timestamped, and lists the masked columns. Renamed files and reports are recognized.
+* The one-line command printed at the end uses forward slashes, which work on every system,
+  and `columns=`, `ip=` and `latlon=` accept file names written with either kind of slash.
+* `quiet=True` silences the messages of `mask_survey()`, `reidentify()`, `check_survey()` and
+  `verify_report()`.
+
 # surveyidmasker (Python) 0.3.0
 
 Port of surveyIDmasker (R) 0.3.0.

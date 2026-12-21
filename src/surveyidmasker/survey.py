@@ -5,21 +5,22 @@ import shlex
 import sys
 import textwrap
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import pandas as pd
 
 from . import utils
 from .detect import (ID_COLUMN_NAMES, ID_PATTERNS, is_ip_column, is_latitude, is_longitude,
-                     normalize_name, suggest_id_columns)
+                     is_masked_column, normalize_name, suggest_id_columns)
+from . import timestamp as _ts
 from .key import add_key_use, derive_key, read_key_file, write_key_file
 from .location import ip_region, latlon_region, read_ip_db
 from .mask import Codebook, mask_with
-from .read_write import long_labels, read_survey, write_survey
+from .read_write import (long_labels, read_survey, read_units, unit_file, unit_label,
+                         units_summary, write_survey, write_workbook, xlsx_sheets)
 from .reidentify import LAT_TAG, LON_TAG
-from .scan_text import mask_in_text
-from .scan_text import scan_text as _scan_text
+from .scan_text import find_text_ids, mask_in_text, row_text
 from .utils import is_blank, to_str
 
 QUIT_WORDS = ("q", "quit", "exit")
@@ -29,11 +30,15 @@ MODES = ("full", "country_state")
 @dataclass
 class MaskResult:
     """With one file, ``data`` and ``output`` are the masked DataFrame and its
-    path. With several files, both are dicts keyed by the file's path."""
+    path. With several files, both are dicts keyed by the file's path. For an
+    Excel file with several sheets ``data`` is a dict keyed by
+    ``"path [sheet]"``. ``timestamped`` is True when the report got a
+    timestamp."""
     data: Any
     output: Any
     report: str
     key_file: str
+    timestamped: bool = False
 
 
 class Stopped(Exception):
@@ -121,22 +126,30 @@ def expand_files(file):
     return list(dict.fromkeys(out))
 
 
-def _read_each(paths, header_rows, skip_unreadable=False):
+def _slash(x):
+    """Paths are compared with forward slashes, so "C:/data/a.csv" and
+    "C:\\data\\a.csv" are the same file."""
+    return str(x).replace("\\", "/")
+
+
+def _read_each(paths, header_rows, skip_unreadable=False, say=print):
+    """Reads each file, as its parts: the whole file, or each sheet of an
+    Excel file with several sheets."""
     files = {}
     for f in paths:
         try:
-            x = read_survey(f, header_rows)
+            units = read_units(f, header_rows)
         except Exception as e:  # noqa: BLE001
             if not skip_unreadable:
                 raise
             print(f"Could not read {os.path.basename(f)}: {e}")
             continue
-        print(f"Read {os.path.basename(f)}: {len(x.data)} rows, {x.data.shape[1]} columns.")
-        files[f] = x
+        say(f"Read {units_summary(units)}.")
+        files.update(units)
     return files
 
 
-def choose_files(header_rows):
+def choose_files(header_rows, say=print):
     """Guided choice of the files: one or several paths (drag them into the
     terminal), or a folder."""
     print("Give the survey file(s) to mask (.csv, .sav, .dta or .xlsx): one path, several\n"
@@ -151,7 +164,7 @@ def choose_files(header_rows):
             continue
         if not paths:
             continue
-        files = _read_each(paths, header_rows, skip_unreadable=True)
+        files = _read_each(paths, header_rows, skip_unreadable=True, say=say)
         if files:
             return files
         print("None of the chosen files could be read.")
@@ -159,17 +172,19 @@ def choose_files(header_rows):
 
 # --- choosing columns -----------------------------------------------------
 
-def _choose_columns(data, ask, batch=False):
+def _choose_columns(data, ask, batch=False, quiet=False):
     found = suggest_id_columns(data, include_empty=True)
     sugg = found[~found["empty"]]
     empty = list(found.loc[found["empty"], "column"])
     if not ask:
         if sugg.empty and batch:
-            print("No identifier columns found: this file will not be masked.", file=sys.stderr)
+            if not quiet:
+                print("No identifier columns found: this file will not be masked.", file=sys.stderr)
             return []
         if sugg.empty:
             raise ValueError("No identifier columns with data were found. Pass them with `columns=`.")
-        print("Masking the suggested columns:", ", ".join(sugg["column"]), file=sys.stderr)
+        if not quiet:
+            print("Masking the suggested columns:", ", ".join(sugg["column"]), file=sys.stderr)
         return list(sugg["column"])
     cols = list(data.columns)
     if not len(data):
@@ -222,6 +237,8 @@ def resolve_columns(data, columns):
     if isinstance(columns, str) and columns == "suggested":
         cols = list(suggest_id_columns(data)["column"])
         if not cols:
+            if any(is_masked_column(data[c]) for c in data.columns):
+                raise ValueError("This file is already masked: no other identifier columns were found.")
             raise ValueError("No identifier columns were found. Give them with `columns=`.")
         return cols
     if isinstance(columns, (str, int, float)):
@@ -239,51 +256,72 @@ def resolve_columns(data, columns):
     return list(dict.fromkeys(columns))
 
 
+def _part_names(part):
+    """The names a part can be given by in a dict (``columns``, ``ip``,
+    ``latlon``): the part itself ("study.xlsx [Data]", with or without its
+    folder), then its file."""
+    return list(dict.fromkeys(_slash(n) for n in (
+        part, os.path.basename(part), unit_file(part), os.path.basename(unit_file(part)))))
+
+
 def _columns_for(columns, path, paths):
-    """The `columns` argument for one file: a dict keyed by file gives each
-    file its own columns."""
+    """The `columns` argument for one part: a dict keyed by file (or by
+    "file [sheet]") gives each its own columns."""
     if not isinstance(columns, dict):
         return columns
+    columns = {_slash(k): v for k, v in columns.items()}
     base = os.path.basename(path)
-    hit = [k for k in (path, base) if k in columns]
+    hit = [k for k in _part_names(path) if k in columns]
     if not hit:
+        # A sheet left out of the dict is not masked.
+        if unit_file(path) != path:
+            return []
         raise ValueError(f"`columns` has no entry for {base}")
-    if sum(os.path.basename(p) == base for p in paths) > 1 and path not in columns:
+    if sum(os.path.basename(p) == base for p in paths) > 1 and _slash(path) not in columns:
         raise ValueError(f"Several files are called {base}: name them by full path in `columns`.")
     return columns[hit[0]]
 
 
-def _batch_columns(data, columns, batch, name):
+def _batch_columns(data, columns, batch, name, quiet=False):
     """With several files a file without the given columns, or without
     suggested ones, is left out (and listed in the report) instead of
     stopping everything."""
+    def tell(msg):
+        if not quiet:
+            print(msg, file=sys.stderr)
+
     if not batch:
         return resolve_columns(data, columns)
     if isinstance(columns, str) and columns == "suggested":
         found = list(suggest_id_columns(data)["column"])
         if not found:
-            print(f"No identifier columns found in {name}: it will not be masked.", file=sys.stderr)
+            tell(f"No identifier columns found in {name}: it will not be masked.")
         return found
     if _is_numbers(columns):
         return resolve_columns(data, columns)
     cols = [columns] if isinstance(columns, str) else list(columns)
     missing = [c for c in dict.fromkeys(cols) if c not in data.columns]
     if missing:
-        print(f"Not in {name}: {', '.join(missing)}", file=sys.stderr)
+        tell(f"Not in {name}: {', '.join(missing)}")
     if len(missing) == len(set(cols)):
-        print(f"{name} will not be masked.", file=sys.stderr)
+        tell(f"{name} will not be masked.")
     return [c for c in dict.fromkeys(cols) if c in data.columns]
 
 
-def list_columns(file):
+def list_columns(file, sheet=1):
     """Print the columns of a survey file with their numbers (``*`` =
-    suggested identifier column) and return them as a DataFrame."""
-    data = read_survey(file).data
+    suggested identifier column) and return them as a DataFrame. For Excel
+    files ``sheet`` is the sheet (name or number)."""
+    x = read_survey(file, sheet=sheet)
+    data = x.data
+    if os.path.splitext(os.fspath(file))[1].lower() == ".xlsx" and len(xlsx_sheets(file)) > 1:
+        print(f'Sheet "{x.sheet}" (other sheets: list_columns(file, sheet=...)):')
     found = suggest_id_columns(data, include_empty=True)
     empty = list(found.loc[found["empty"], "column"])
     sugg = list(found.loc[~found["empty"], "column"])
     cols = list(data.columns)
-    print(_format_columns(_column_labels(cols, sugg, empty)))
+    if cols:
+        print(_format_columns(_column_labels(cols, sugg, empty)))
     return pd.DataFrame({"number": range(1, len(cols) + 1), "column": cols,
                          "suggested": [c in sugg for c in cols],
                          "empty": [c in empty for c in cols]})
@@ -306,22 +344,25 @@ def _modes_by_file(value, applies, paths, name):
 
     if not isinstance(value, dict):
         return {p: check(value) for p in applies}
-    bad = [k for k in value if k not in paths and k not in [os.path.basename(p) for p in paths]]
+    value = {_slash(k): v for k, v in value.items()}
+    known = {n for p in paths for n in _part_names(p)}
+    bad = [k for k in value if k not in known]
     if bad:
         raise ValueError(f"`{name}` names a file that is not being masked: {', '.join(bad)}")
     for p in applies:
-        hit = [k for k in (p, os.path.basename(p)) if k in value]
+        hit = [k for k in _part_names(p) if k in value]
         if hit:
             out[p] = check(value[hit[0]])
     return out
 
 
-def _choose_mode(mode, what, ask):
+def _choose_mode(mode, what, ask, quiet=False):
     if mode is not None:
         return mode
     if not ask:
         arg = "ip" if what == "IP addresses" else "latlon"
-        print(f"Masking {what} fully (set it with {arg}=).", file=sys.stderr)
+        if not quiet:
+            print(f"Masking {what} fully (set it with {arg}=).", file=sys.stderr)
         return "full"
     choice = _ask_choice(f"How should {what} be masked?", [
         "Fully masked, like the other identifiers (MSK + code)",
@@ -356,6 +397,11 @@ def _unknown_note(region, values, what):
 
 
 # --- masking one file -------------------------------------------------------
+
+TEXT_NOTE_FOUND = ("Possible identifiers were found inside other columns (see the report). "
+                   "Check them, or rerun with mask_text=True.")
+TEXT_NOTE_MASKED = "Identifiers found inside other columns were replaced with their codes (see the report)."
+
 
 def _mask_one(x, columns, cb, latlon, ip, ip_cols, db, scan_text, mask_text, originals):
     """Masks the chosen columns of one file. Returns the masked data, notes for
@@ -399,30 +445,82 @@ def _mask_one(x, columns, cb, latlon, ip, ip_cols, db, scan_text, mask_text, ori
     text_found = None
     if scan_text:
         others = [c for c in data.columns if c not in columns]
-        text_found = _scan_text(data, others, known_ids=originals)
+        # Row numbers as in the file, below its header rows.
+        text_found = find_text_ids(data, others, known_ids=originals,
+                                   first_row=len(x.header or []) + 1)
         if len(text_found):
-            if mask_text:
-                for col in dict.fromkeys(text_found["column"]):
-                    put(col, mask_in_text(list(data[col]), cb, originals))
-                    changed.append(col)
-                notes.append("Identifiers found inside other columns were replaced with their codes (see the report).")
-            else:
-                notes.append("Possible identifiers were found inside other columns (see the report). "
-                             "Check them, or rerun with mask_text=True.")
+            notes.append(TEXT_NOTE_FOUND)
 
     if x.format == "sav":
         long = long_labels(x)
         if long:
             notes.append(f"{len(long)} SPSS variable label(s) longer than 256 characters were "
                          f"shortened (an SPSS file limit): {', '.join(map(str, long))}.")
-    return {"data": data, "notes": notes, "text_found": text_found, "rows": len(data),
-            "changed": changed, "original": x.data[list(columns)]}
+    out = {"data": data, "notes": notes, "text_found": text_found, "rows": len(data),
+           "changed": changed, "original": x.data[list(columns)]}
+    if mask_text and text_found is not None and len(text_found):
+        out = _mask_found_text(out, cb, originals)
+    return out
+
+
+def _mask_found_text(r, cb, originals):
+    """Replaces the identifiers found inside other columns of a masked file (a
+    result of _mask_one) with their codes."""
+    for col in dict.fromkeys(r["text_found"]["column"]):
+        r["data"][col] = pd.Series(mask_in_text(list(r["data"][col]), cb, originals),
+                                   index=r["data"].index, dtype=object)
+        r["changed"].append(col)
+    r["notes"] = [TEXT_NOTE_MASKED if n == TEXT_NOTE_FOUND else n for n in r["notes"]]
+    return r
+
+
+def _found_lines(tf, pad=""):
+    """One line per finding, e.g.
+    ``comment                      Prolific ID        2 cell(s): rows 4, 9``"""
+    return [f"{pad}  {c:<28} {t:<18} {n} cell(s): {r}"
+            for c, t, n, r in zip(tf["column"], tf["type"], tf["cells"], row_text(tf["rows"]))]
+
+
+def _choose_mask_text(found):
+    """Lists the identifiers found inside other columns and asks whether to
+    replace them. ``found`` holds the results of _mask_one that have any,
+    keyed by part."""
+    several = len({unit_file(p) for p in found}) > 1
+    print(f"\nSome identifiers also appear in the following {'files' if several else 'file'},\n"
+          "in columns that are not being masked (for example, a worker ID\n"
+          "typed into a text answer):\n")
+    for p, r in found.items():
+        print("  " + os.path.basename(p))
+        print("\n".join(_found_lines(r["text_found"], "  ")))
+    print("\nReplace them with the same codes as in the masked columns?\n"
+          "  y = replace them   n = leave them as they are (they will be listed in the report)")
+    while True:
+        ans = _ask_line("[Y/n, or q to exit] ").lower()
+        if ans in ("", "y", "yes"):
+            return True
+        if ans in ("n", "no"):
+            return False
+        print("Please type y or n (or q to exit).")
+
+
+def _choose_timestamp():
+    print("\nGet an independent timestamp for your report? (needs an internet connection).")
+    while True:
+        ans = _ask_line("[Y/n, or q to exit] ").lower()
+        if ans in ("", "y", "yes"):
+            return True
+        if ans in ("n", "no"):
+            return False
+        print("Please type y or n (or q to exit).")
 
 
 # --- report and repeat command ---------------------------------------------
 
-def _write_report(path, inputs, outputs, results, cols, key, new_key, ip_of, latlon_of,
-                  mask_text, skipped):
+def _write_report(path, files, inputs, outputs, results, cols, key, new_key, ip_of, latlon_of,
+                  mask_text, skipped, timestamp=False):
+    """``files`` holds every part read (files, or sheets of Excel files),
+    ``inputs`` the parts masked, and ``outputs`` the masked files, keyed by
+    original file."""
     from . import __version__
     label = lambda m: "country/US state kept" if m == "country_state" else "full"  # noqa: E731
     # One line in the header when every file uses the same rule; otherwise the
@@ -431,10 +529,12 @@ def _write_report(path, inputs, outputs, results, cols, key, new_key, ip_of, lat
     same_loc = len(set(latlon_of.values())) <= 1
     ip = next(iter(ip_of.values())) if ip_of and same_ip else None
     latlon = next(iter(latlon_of.values())) if latlon_of and same_loc else None
-    batch = len(inputs) > 1 or bool(skipped)
+    masked_files = list(outputs)
+    skipped_files = [f for f in dict.fromkeys(unit_file(p) for p in files) if f not in masked_files]
+    batch = len(masked_files) > 1 or bool(skipped_files)
     kind = "new" if new_key else "existing key"
-    if len(inputs) > 1:
-        key_line = f"Key:             one key for all {len(inputs)} files, created {key.created} ({kind})"
+    if len(masked_files) > 1:
+        key_line = f"Key:             one key for all {len(masked_files)} files, created {key.created} ({kind})"
     else:
         key_line = f"Key:             created {key.created} ({kind})"
     lines = [
@@ -453,40 +553,59 @@ def _write_report(path, inputs, outputs, results, cols, key, new_key, ip_of, lat
         lines.append("Locations:       differ by file (see each file)")
     lines += ["Codes:           encrypted with a private key kept in a separate file",
               "Blank values:    MSKblank"]
-    for i, p in enumerate(inputs, 1):
-        r = results[p]
+    if timestamp:
+        lines.append("Timestamp:       at the end of this report")
+    for i, f in enumerate(masked_files, 1):
         pad = "   " if batch else ""
         lines.append("")
         if batch:
-            lines.append(f"{i}. {os.path.basename(p)} -> {os.path.basename(outputs[p])}")
+            lines.append(f"{i}. {os.path.basename(f)} -> {os.path.basename(outputs[f])}")
         else:
-            lines += ["Original file:   " + os.path.basename(p),
-                      "Masked file:     " + os.path.basename(outputs[p])]
-        lines.append(f"{pad}Rows: {r['rows']}")
-        lines.append(f"{pad}Masked columns: {', '.join(map(str, cols[p]))}")
-        if not same_ip and p in ip_of:
-            lines.append(f"{pad}IP addresses: {label(ip_of[p])}")
-        if not same_loc and p in latlon_of:
-            lines.append(f"{pad}Locations: {label(latlon_of[p])} (latitude/longitude)")
-        lines += [f"{pad}Note: {n}" for n in r["notes"]]
-        tf = r["text_found"]
-        if tf is not None and len(tf):
-            lines.append(f"{pad}Possible identifiers in other columns ({'masked' if mask_text else 'NOT masked'}):")
-            lines += [f"{pad}  {t.column:<30} {t.type:<18} {t.cells} cell(s)" for t in tf.itertuples()]
-        with open(outputs[p], "rb") as f:
-            lines.append(f"{pad}SHA-256 of masked file: {hashlib.sha256(f.read()).hexdigest()}")
-    if skipped:
-        lines += ["", "Not masked (no identifier columns):"] + ["  " + os.path.basename(p) for p in skipped]
+            lines += ["Original file:   " + os.path.basename(f),
+                      "Masked file:     " + os.path.basename(outputs[f])]
+        parts = [u for u in files if unit_file(u) == f]
+        sheets = len(parts) > 1
+        if sheets:
+            lines.append(f"{pad}Sheets: {len(parts)} ({', '.join(files[u].sheet for u in parts)})")
+        for p in parts:
+            spad = pad + "  " if sheets else pad
+            if sheets:
+                note = ""
+                if p not in inputs:
+                    note = (": not masked (no columns to mask)" if files[p].data.shape[1]
+                            else ": empty")
+                lines.append(f'{pad}Sheet "{files[p].sheet}"{note}')
+            if p not in inputs:
+                continue
+            r = results[p]
+            lines.append(f"{spad}Rows: {r['rows']}")
+            lines.append(f"{spad}Masked columns: {', '.join(map(str, cols[p]))}")
+            if not same_ip and p in ip_of:
+                lines.append(f"{spad}IP addresses: {label(ip_of[p])}")
+            if not same_loc and p in latlon_of:
+                lines.append(f"{spad}Locations: {label(latlon_of[p])} (latitude/longitude)")
+            lines += [f"{spad}Note: {n}" for n in r["notes"]]
+            tf = r["text_found"]
+            if tf is not None and len(tf):
+                lines.append(f"{spad}Possible identifiers in other columns "
+                             f"({'masked' if mask_text else 'NOT masked'}):")
+                lines += _found_lines(tf, spad)
+        with open(outputs[f], "rb") as fh:
+            lines.append(f"{pad}SHA-256 of masked file: {hashlib.sha256(fh.read()).hexdigest()}")
+    if skipped_files:
+        lines += ["", "Not masked (no identifier columns):"] + ["  " + os.path.basename(p) for p in skipped_files]
     from . import citation
-    sentence = _methods_sentence(inputs, results, cols, ip_of, latlon_of)
+    sentence = _methods_sentence(inputs, results, cols, ip_of, latlon_of, len(masked_files))
     lines += ["", "For the methods section or README (edit as needed):"]
     lines += ["  " + s for s in textwrap.wrap(sentence, 75)]
     lines += ["", "Reference:"] + ["  " + s for s in textwrap.wrap(citation(), 75)]
+    if timestamp:
+        lines.append("")   # a blank line before the timestamp added at the end
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
 
 
-def _methods_sentence(inputs, results, cols, ip_of, latlon_of):
+def _methods_sentence(inputs, results, cols, ip_of, latlon_of, n=None):
     """A sentence describing the masking, ready to paste into a paper or a
     replication package README."""
     from . import __version__
@@ -495,7 +614,7 @@ def _methods_sentence(inputs, results, cols, ip_of, latlon_of):
     kinds = [k for k in kinds if k != "other identifiers"] + [k for k in kinds if k == "other identifiers"]
     what = ", ".join(kinds[:-1]) + " and " + kinds[-1] if len(kinds) > 1 else (kinds[0] if kinds else "")
     what = "" if kinds == ["other identifiers"] else f" ({what})"
-    n = len(inputs)
+    n = len(inputs) if n is None else n
     same = " in both data files" if n == 2 else f" in all {n} data files" if n > 2 else ""
     s = (f"Participant identifiers{what} were replaced with codes encrypted with a private key, "
          f"using surveyIDmasker {__version__} (Zanibellato, 2026); the same identifier received "
@@ -545,38 +664,42 @@ def _mode_arg(name, modes):
         return None
     if len(set(modes.values())) == 1:
         return f"{name}={_q(next(iter(modes.values())))}"
-    names = list(modes)
+    names = [_slash(p) for p in modes]
     base = [os.path.basename(p) for p in names]
     keys = names if len(set(base)) < len(base) else base
-    return f"{name}={{" + ", ".join(f"{_q(k)}: {_q(modes[p])}" for k, p in zip(keys, names)) + "}"
+    return f"{name}={{" + ", ".join(f"{_q(k)}: {_q(m)}" for k, m in zip(keys, modes.values())) + "}"
 
 
-def _repeat_command(paths, cols, suggested, ip_of, latlon_of, ip_db, key_file, mask_text):
+def _repeat_command(paths, cols, suggested, ip_of, latlon_of, ip_db, key_file, mask_text,
+                    timestamp=False):
+    # Paths are written with forward slashes, which Python reads on every
+    # system (and which paste into a command line without escaping).
     vec = lambda x: "[" + ", ".join(_q(c) for c in x) + "]"  # noqa: E731
+    files = list(dict.fromkeys(_slash(unit_file(p)) for p in paths))
+    file_arg = _q(files[0]) if len(files) == 1 else "[" + ",\n    ".join(_q(f) for f in files) + "]"
     if len(paths) == 1:
-        file_arg = _q(paths[0])
         col_arg = "columns=" + (_q("suggested") if suggested[paths[0]] else vec(cols[paths[0]]))
+    elif all(suggested.values()):
+        col_arg = 'columns="suggested"'
     else:
-        file_arg = "[" + ",\n    ".join(_q(p) for p in paths) + "]"
-        if all(suggested.values()):
-            col_arg = 'columns="suggested"'
-        else:
-            base = [os.path.basename(p) for p in paths]
-            keys = paths if len(set(base)) < len(base) else base
-            col_arg = "columns={\n      " + ",\n      ".join(
-                f"{_q(k)}: " + (_q("suggested") if suggested[p] else vec(cols[p]))
-                for k, p in zip(keys, paths)) + "}"
+        sp = [_slash(p) for p in paths]
+        base = [os.path.basename(p) for p in sp]
+        keys = sp if len(set(base)) < len(base) else base
+        col_arg = "columns={\n      " + ",\n      ".join(
+            f"{_q(k)}: " + (_q("suggested") if suggested[p] else vec(cols[p]))
+            for k, p in zip(keys, paths)) + "}"
     args = [file_arg, col_arg, _mode_arg("ip", ip_of), _mode_arg("latlon", latlon_of),
-            f"ip_db={_q(ip_db)}" if ip_db else None, f"key_file={_q(key_file)}",
-            "mask_text=True" if mask_text else None]
+            f"ip_db={_q(_slash(ip_db))}" if ip_db else None, f"key_file={_q(_slash(key_file))}",
+            "mask_text=True" if mask_text else None,
+            "timestamp=True" if timestamp else None]
     return "mask_survey(" + ",\n  ".join(a for a in args if a) + ")"
 
 
 # --- the main function --------------------------------------------------------
 
 def mask_survey(file=None, columns=None, ip=None, latlon=None, ip_db=None, key_file=None,
-                scan_text=True, mask_text=False, output=None, overwrite=False,
-                header_rows=None, interactive=None):
+                scan_text=True, mask_text=None, output=None, overwrite=False,
+                header_rows=None, interactive=None, timestamp=None, quiet=False):
     """Mask participant identifiers in survey files.
 
     Replaces identifiers (Prolific/Connect/MTurk IDs, IP addresses, locations,
@@ -586,60 +709,91 @@ def mask_survey(file=None, columns=None, ip=None, latlon=None, ip_db=None, key_f
     ``reidentify`` restores the originals given the key.
 
     ``file`` can be one path, a list of paths or a folder: several files are
-    masked with the same key and described in one report. Anything you pass is
-    not asked; with no ``file`` or ``columns`` (and a terminal) you are guided
-    step by step.
+    masked with the same key and described in one report. Every sheet of an
+    Excel file is masked, with the same key; the masked file keeps all the
+    sheets (values only, not the formatting). Anything you pass is not asked;
+    with no ``file`` or ``columns`` (and a terminal) you are guided step by
+    step.
 
     ``columns`` is a list of names, 1-based numbers (one file only; see
-    ``list_columns``) or ``"suggested"``; with several files it can also be a
-    dict keyed by file name. ``ip`` and ``latlon`` are ``"full"`` or
-    ``"country_state"`` (the latter needs ``ip_db`` for IP addresses), or a dict
-    keyed by file name to give each file its own rule. The original files are
-    never changed. Returns a :class:`MaskResult`.
+    ``list_columns``) or ``"suggested"``; with several files (or sheets) it can
+    also be a dict keyed by file name, or by ``"study.xlsx [Data]"`` for a
+    sheet. ``ip`` and ``latlon`` are ``"full"`` or ``"country_state"`` (the
+    latter needs ``ip_db`` for IP addresses), or a dict keyed by file name to
+    give each file its own rule.
+
+    ``mask_text``: also replace identifiers found in other columns with their
+    codes (in the guided mode, what was found is shown before saving and you
+    are asked). ``timestamp``: get an independent RFC 3161 timestamp of the
+    report from a public service (needs an internet connection; only the
+    report's SHA-256 fingerprint is sent). It is added at the end of the
+    report; check it with :func:`verify_report`. In the guided mode you are
+    asked. ``quiet=True`` prints no messages about what was done (questions
+    in the guided mode are still asked). The original files are never changed.
+    Returns a :class:`MaskResult`.
     """
     ask = sys.stdin.isatty() if interactive is None else interactive
     try:
         return _mask_survey(file, columns, ip, latlon, ip_db, key_file, scan_text,
-                            mask_text, output, overwrite, header_rows, ask)
+                            mask_text, output, overwrite, header_rows, ask, timestamp, quiet)
     except Stopped as e:
         raise SystemExit(str(e))
 
 
 def _mask_survey(file, columns, ip, latlon, ip_db, key_file, scan_text, mask_text,
-                 output, overwrite, header_rows, ask):
-    if ask and (file is None or columns is None):
-        if file is None:
-            print("You can mask one file, or several files using the same key.")
-        print("Type q at any question to exit. Nothing is saved until the end.\n")
+                 output, overwrite, header_rows, ask, timestamp, quiet):
+    guided = ask and (file is None or columns is None)
 
-    # 1. The files
+    def say(*a, **k):
+        if not quiet:
+            print(*a, **k)
+
+    def tell(*a):
+        if not quiet:
+            print(*a, file=sys.stderr)
+
+    if guided:
+        if file is None:
+            say("You can mask one file, or several files using the same key.")
+        say("Type q at any question to exit. Nothing is saved until the end.\n")
+
+    # 1. The files. Each sheet of an Excel file is masked as a part of its own;
+    # `files` holds the parts (the whole file, or one sheet), keyed by part.
     if file is None:
         if not ask:
             raise ValueError("Please give the path of the file to mask.")
-        files = choose_files(header_rows)
+        files = choose_files(header_rows, say=say)
     else:
-        files = _read_each(expand_files(file), header_rows)
+        files = _read_each(expand_files(file), header_rows, say=say)
     paths = list(files)
     n = len(paths)
-    batch = n > 1
+    input_files = list(dict.fromkeys(unit_file(p) for p in paths))
+    batch = len(input_files) > 1     # several files: one report and key for all
+    multi = n > 1                    # several parts: files or sheets
     if batch and output is not None:
         raise ValueError("`output` can only be used with one file.")
-    if batch and _is_numbers(columns):
-        raise ValueError("Column numbers differ from file to file: with several files, give column "
+    if multi and _is_numbers(columns):
+        raise ValueError("Column numbers differ from file to file (and sheet to sheet): give column "
                          'names, "suggested", or a dict keyed by file.')
     if batch:
-        print(f"\n{n} files will be masked using the same key.")
+        say(f"\n{len(input_files)} files will be masked using the same key.")
+    elif multi:
+        say("\nEach sheet will be masked, using the same key.")
 
-    # 2. The columns of each file
+    # 2. The columns of each part
     skipped, cols = [], {}
     for i, p in enumerate(paths, 1):
         data = files[p].data
-        if batch and columns is None and ask:
-            print("\n" + _rule(f"File {i} of {n}: {os.path.basename(p)}"))
+        # An empty sheet has nothing to mask.
+        if not data.shape[1]:
+            skipped.append(p)
+            continue
+        if multi and columns is None and ask:
+            say("\n" + _rule(f"{'File' if batch else 'Sheet'} {i} of {n}: {unit_label(p)}"))
         if columns is None:
-            sel = _choose_columns(data, ask, batch)
+            sel = _choose_columns(data, ask, multi, quiet)
         else:
-            sel = _batch_columns(data, _columns_for(columns, p, paths), batch, os.path.basename(p))
+            sel = _batch_columns(data, _columns_for(columns, p, paths), multi, unit_label(p), quiet)
         if sel:
             cols[p] = sel
         else:
@@ -660,15 +814,15 @@ def _mask_survey(file, columns, ip, latlon, ip_db, key_file, scan_text, mask_tex
     undecided = list(dict.fromkeys([p for p, m in latlon_of.items() if m is None]
                                    + [p for p, m in ip_of.items() if m is None]))
     if undecided:
-        if ask and batch:
-            title = (f"For all {n} files" if len(undecided) == len(paths) else
-                     "IP addresses and locations: " + ", ".join(os.path.basename(p) for p in undecided))
-            print("\n" + _rule(title))
+        if ask and multi:
+            title = (f"For all {len(paths)} {'files' if batch else 'sheets'}" if len(undecided) == len(paths)
+                     else "IP addresses and locations: " + ", ".join(unit_label(p) for p in undecided))
+            say("\n" + _rule(title))
         if any(m is None for m in latlon_of.values()):
-            mode = _choose_mode(None, "latitude/longitude", ask)
+            mode = _choose_mode(None, "latitude/longitude", ask, quiet)
             latlon_of = {p: m or mode for p, m in latlon_of.items()}
         if any(m is None for m in ip_of.values()):
-            mode = _choose_mode(None, "IP addresses", ask)
+            mode = _choose_mode(None, "IP addresses", ask, quiet)
             ip_of = {p: m or mode for p, m in ip_of.items()}
     if "country_state" in ip_of.values() and ip_db is None:
         ip_db = _choose_ip_db(ask)
@@ -676,11 +830,14 @@ def _mask_survey(file, columns, ip, latlon, ip_db, key_file, scan_text, mask_tex
             ip_of = {p: "full" for p in ip_of}
     if ip_db is not None and not os.path.exists(ip_db):
         raise FileNotFoundError(f"IP database not found: {ip_db}")
+    if timestamp is None:
+        timestamp = bool(guided and _choose_timestamp())
 
     # 4. Where everything goes. All checks happen before anything is written.
     stamp = utils.time_stamp()
-    out_paths = {p: output or re.sub(r"(\.[^.]+)$", f"_masked_{stamp}\\1", p) for p in paths}
-    first = paths[0]
+    masked_files = list(dict.fromkeys(unit_file(p) for p in paths))
+    out_paths = {f: output or re.sub(r"(\.[^.]+)$", f"_masked_{stamp}\\1", f) for f in masked_files}
+    first = masked_files[0]
     if batch:
         report_path = os.path.join(os.path.dirname(first), f"batch_masked_{stamp}_report.txt")
     else:
@@ -689,7 +846,7 @@ def _mask_survey(file, columns, ip, latlon, ip_db, key_file, scan_text, mask_tex
     if not overwrite and existing:
         raise FileExistsError(f"Output already exists: {', '.join(existing)}\n"
                               "Use overwrite=True to replace it.")
-    if any(os.path.abspath(o) == os.path.abspath(p) for p, o in out_paths.items()):
+    if any(os.path.abspath(o) == os.path.abspath(f) for f, o in out_paths.items()):
         raise ValueError("The output must be a different file from the original.")
 
     # A key is never overwritten: that would make earlier masked files
@@ -711,7 +868,7 @@ def _mask_survey(file, columns, ip, latlon, ip_db, key_file, scan_text, mask_tex
     cb = Codebook(key)
     db = None
     if "country_state" in ip_of.values():
-        print("Reading the IP database (this can take a minute)...")
+        say("Reading the IP database (this can take a minute)...")
         db = read_ip_db(ip_db)
     # IDs from all files are looked for in the free text of every file.
     originals = []
@@ -720,61 +877,96 @@ def _mask_survey(file, columns, ip, latlon, ip_db, key_file, scan_text, mask_tex
             originals += [v.strip(" \t\r\n") for v in map(to_str, files[p].data[c]) if v is not None]
     results = {}
     for i, p in enumerate(paths, 1):
-        if batch:
-            print(f"Masking {os.path.basename(p)} ({i} of {len(paths)})...", end="")
+        if multi:
+            say(f"Masking {unit_label(p)} ({i} of {len(paths)})...", end="")
         results[p] = _mask_one(files[p], cols[p], cb, latlon_of.get(p), ip_of.get(p),
-                               ip_cols[p], db, scan_text, mask_text, originals)
-        if batch:
-            print(f" done, {len(cols[p])} column(s)")
+                               ip_cols[p], db, scan_text, bool(mask_text), originals)
+        if multi:
+            say(f" done, {len(cols[p])} column(s)")
+    # In the guided mode, identifiers found inside other columns are shown
+    # before anything is saved, and the user decides whether to replace them.
+    found = {p: r for p, r in results.items() if r["text_found"] is not None and len(r["text_found"])}
+    if guided and mask_text is None and found:
+        mask_text = _choose_mask_text(found)
+        if mask_text:
+            for p in found:
+                results[p] = _mask_found_text(results[p], cb, originals)
+    mask_text = bool(mask_text)
 
     suggested = {p: cols[p] == list(suggest_id_columns(files[p].data)["column"]) for p in paths}
 
-    # 6. Writing
-    for p in paths:
-        x = files[p]
-        x.data = results[p]["data"]
-        write_survey(x, out_paths[p], changed=results[p]["changed"])
+    # 6. Writing. The sheets of an Excel file are written together, the ones
+    # not masked unchanged.
+    for f in masked_files:
+        sheets = [replace(files[u], data=results[u]["data"]) if u in results else files[u]
+                  for u in files if unit_file(u) == f]
+        if len(sheets) > 1:
+            write_workbook(sheets, out_paths[f])
+        else:
+            u = next(u for u in files if unit_file(u) == f)
+            write_survey(sheets[0], out_paths[f], changed=results[u]["changed"])
     if new_key:
         write_key_file(key.secret, key_file, created=key.created)
-    add_key_use(key_file, [os.path.basename(p) for p in paths])
-    _write_report(report_path, paths, out_paths, results, cols, key, new_key,
-                  ip_of, latlon_of, mask_text, skipped)
+    add_key_use(key_file, [os.path.basename(f) for f in masked_files])
+    _write_report(report_path, files, paths, out_paths, results, cols, key, new_key,
+                  ip_of, latlon_of, mask_text, skipped, timestamp)
+    timestamped = False
+    if timestamp:
+        say("Getting a timestamp of the report...", end="")
+        service = _ts.stamp_file(report_path)
+        if service is None:
+            # Nothing was stamped yet, so the report can still say so.
+            with open(report_path, encoding="utf-8") as fh:
+                text = fh.read().split("\n")
+            text = ["Timestamp:       not obtained (no internet connection, or the services did not answer)"
+                    if ln.startswith("Timestamp:") else ln for ln in text]
+            with open(report_path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(text))
+            say(" failed")
+            tell("Note: no timestamp could be obtained (no internet connection, or the services did "
+                 "not answer). Everything else was saved.")
+        else:
+            timestamped = True
+            say(f" done ({service})")
 
     # 7. Summary
     tag = " (new" if new_key else " (reused"
     if batch:
-        print()
+        say()
         for p in paths:
             for note in results[p]["notes"]:
-                print(f"Note: {os.path.basename(p)}: {note}", file=sys.stderr)
+                tell(f"Note: {unit_label(p)}: {note}")
         if skipped:
-            print("Not masked (no identifier columns): "
-                  + ", ".join(os.path.basename(p) for p in skipped), file=sys.stderr)
-        print("\nMasked files:")
-        for p in paths:
-            print("  " + os.path.basename(out_paths[p]))
-        print(f"Report: {os.path.basename(report_path)}")
-        print(f"Key:    {os.path.basename(key_file)}{tag}, created {key.created})")
-        print(f"Folder: {os.path.dirname(report_path)}")
+            tell("Not masked (no identifier columns): " + ", ".join(unit_label(p) for p in skipped))
+        say("\nMasked files:")
+        for f in masked_files:
+            say("  " + os.path.basename(out_paths[f]))
+        say(f"Report: {os.path.basename(report_path)}{' (timestamped)' if timestamped else ''}")
+        say(f"Key:    {os.path.basename(key_file)}{tag}, created {key.created})")
+        say(f"Folder: {os.path.dirname(report_path)}")
     else:
-        r = results[first]
-        print(f"\nMasked {len(cols[first])} column(s): {', '.join(map(str, cols[first]))}")
-        for note in r["notes"]:
-            print("Note:", note, file=sys.stderr)
-        if r["text_found"] is not None and len(r["text_found"]):
-            print(r["text_found"].to_string(index=False))
-        print(f"Masked file: {out_paths[first]}\nReport:      {report_path}")
-        print(f"Key:         {key_file}{' (new)' if new_key else ' (reused)'}")
+        for p in paths:
+            r = results[p]
+            say(f"\n{unit_label(p) + ': ' if multi else ''}Masked {len(cols[p])} column(s): "
+                f"{', '.join(map(str, cols[p]))}")
+            for note in r["notes"]:
+                tell("Note:", note)
+            if r["text_found"] is not None and len(r["text_found"]):
+                say("\n".join(_found_lines(r["text_found"])))
+        if skipped:
+            tell("Not masked: " + ", ".join(unit_label(p) for p in skipped))
+        say(f"Masked file: {out_paths[first]}\nReport:      {report_path}"
+            f"{' (timestamped)' if timestamped else ''}")
+        say(f"Key:         {key_file}{' (new)' if new_key else ' (reused)'}")
     if new_key:
-        print("\nKEEP THE KEY FILE PRIVATE. Store it with the original data and never share it.\n"
-              "It is the only way to turn the codes back into the original identifiers.",
-              file=sys.stderr)
-    print("\nTo repeat this masking in one line:\n"
-          + _repeat_command(paths, cols, suggested, ip_of, latlon_of, ip_db, key_file, mask_text))
+        tell("\nKEEP THE KEY FILE PRIVATE. Store it with the original data and never share it.\n"
+             "It is the only way to turn the codes back into the original identifiers.")
+    say("\nTo repeat this masking in one line:\n"
+        + _repeat_command(paths, cols, suggested, ip_of, latlon_of, ip_db, key_file, mask_text, timestamp))
 
+    data = {p: results[p]["data"] for p in paths}
     if batch:
-        return MaskResult(data={p: results[p]["data"] for p in paths},
-                          output={p: out_paths[p] for p in paths},
-                          report=report_path, key_file=key_file)
-    return MaskResult(data=results[first]["data"], output=out_paths[first],
-                      report=report_path, key_file=key_file)
+        return MaskResult(data=data, output=dict(out_paths), report=report_path,
+                          key_file=key_file, timestamped=timestamped)
+    return MaskResult(data=data if multi else data[paths[0]], output=out_paths[first],
+                      report=report_path, key_file=key_file, timestamped=timestamped)
