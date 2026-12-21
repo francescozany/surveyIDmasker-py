@@ -22,10 +22,10 @@ can `reidentify` files masked by the other.
 Python 3.11 or newer. (R users: `install.packages("surveyIDmasker")`.)
 
 ```bash
-pip install surveyidmasker
+pip install git+https://github.com/francescozany/surveyIDmasker-py.git
 ```
 
-(From a checkout: `pip install -e .`.)
+To install a specific release, add `@v0.3.3` after `.git`. (From a checkout: `pip install -e .`.)
 
 ## Use
 
